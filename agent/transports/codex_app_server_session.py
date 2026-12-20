@@ -191,8 +191,8 @@ class _ServerRequestRouting:
 
 
 class CodexThreadResumeError(CodexAppServerError):
-    """``thread/resume`` did not hand back the stored thread (unknown/garbage id, rollout still locked by
-    a killed app-server, or codex answered with a different thread). The caller decides the policy."""
+    """``thread/resume`` did not hand back the stored thread (unknown id or a different
+    thread in the reply). The caller decides the policy."""
 
     def __init__(self, thread_id: str, detail: str) -> None:
         super().__init__(code=-32600, message=f"codex thread {thread_id[:8]} could not be resumed: {detail}")
@@ -260,8 +260,8 @@ class CodexAppServerSession:
 
     def ensure_started(self) -> str:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
-        the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call
-        starts a fresh thread on the same handshaken client."""
+        the codex thread id. A :class:`CodexThreadResumeError` allows a fresh start on the next call.
+        Transport failures and temporary rollout locks preserve the stored id for retry."""
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
@@ -279,8 +279,12 @@ class CodexAppServerSession:
         if self._model:
             params["model"] = self._model
         if self._resume_thread_id:
-            wanted, self._resume_thread_id = self._resume_thread_id, None  # one attempt per stored id
-            thread_id = self._resume_thread(wanted, params)
+            try:
+                thread_id = self._resume_thread(self._resume_thread_id, params)
+            except CodexThreadResumeError:
+                self._resume_thread_id = None
+                raise
+            self._resume_thread_id = None
             # A resumed thread may carry a tier an earlier process selected (CLI ``/fast`` rebuilds the agent),
             # so its first turn sends Hermes' tier even when that is a clearing null.
             self._service_tier_sent = _TIER_UNKNOWN
@@ -306,7 +310,13 @@ class CodexAppServerSession:
         assert self._client is not None
         try:
             result = self._client.request("thread/resume", {"threadId": wanted, **params}, timeout=15)
+        except CodexAppServerTransportError:
+            # A dead connection says nothing about the stored thread. Let
+            # the runtime retire this client and preserve the binding.
+            raise
         except CodexAppServerError as exc:
+            if "rollout is locked" in exc.message.lower():
+                raise
             raise CodexThreadResumeError(wanted, exc.message) from exc
         thread_id = _extract_thread_id(result)
         if thread_id != wanted:

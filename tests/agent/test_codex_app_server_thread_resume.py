@@ -9,6 +9,8 @@ back fails closed: fresh thread, binding dropped, one status-rail notice.
 
 from pathlib import Path
 
+import pytest
+
 from agent.transports import codex_app_server_session as session_mod
 from agent.transports.codex_app_server import CodexAppServerError
 from agent.transports.codex_app_server_session import CodexAppServerSession, TurnResult
@@ -114,5 +116,37 @@ def test_the_binding_is_stored_and_read_through_the_writer_handle(tmp_path):
             assert _stored_codex_thread_id(agent) == "thread-9"
             _store_codex_thread_id(agent, None)
             assert _stored_codex_thread_id(agent) is None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("failure", [
+    CodexAppServerError(code=-32603, message="rollout is locked"),
+    session_mod.CodexAppServerTransportError(code=-1, message="transport closed"),
+    TimeoutError("resume timed out"),
+])
+def test_transient_resume_failure_keeps_binding_for_next_request(monkeypatch, tmp_path, failure):
+    class BusyClient(_WireClient):
+        busy = True
+
+        def request(self, method, params=None, timeout=30.0):
+            if method == "thread/resume" and self.busy:
+                self.requests.append((method, params))
+                raise failure
+            return super().request(method, params, timeout)
+
+    monkeypatch.setattr(session_mod, "CodexAppServerClient", BusyClient)
+    monkeypatch.setattr(CodexAppServerSession, "run_turn", _run_turn)
+    _WireClient.instances, _WireClient.dead, _WireClient.counter = [], set(), 0
+    db = open_persistence(profile_scope(home=Path(tmp_path)))
+    try:
+        assert _agent(db).run_conversation("First")["completed"]
+        blocked = _agent(db).run_conversation("Second", conversation_history=[])
+        assert db.sessions.get_model_config_value(SID, "codex_thread_id") == "thread-1"
+        assert not blocked["completed"]
+        assert [m for m, _ in _WireClient.instances[1].requests] == ["thread/resume"]
+        BusyClient.busy = False
+        assert _agent(db).run_conversation("Retry", conversation_history=[])["completed"]
+        assert _WireClient.instances[2].requests[0][1]["threadId"] == "thread-1"
     finally:
         db.close()
