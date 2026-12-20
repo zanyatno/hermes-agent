@@ -121,7 +121,9 @@ def test_the_binding_is_stored_and_read_through_the_writer_handle(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [
-    CodexAppServerError(code=-32603, message="rollout is locked"),
+    CodexAppServerError(code=-32600, message="thread thread-1 already has an active writer"),
+    CodexAppServerError(code=-32600, message="draining", data={"reason": "serverShuttingDown"}),
+    CodexAppServerError(code=-32001, message="overloaded"),
     session_mod.CodexAppServerTransportError(code=-1, message="transport closed"),
     TimeoutError("resume timed out"),
 ])
@@ -147,6 +149,7 @@ def test_transient_resume_failure_keeps_binding_for_next_request(monkeypatch, tm
         assert [m for m, _ in _WireClient.instances[1].requests] == ["thread/resume"]
         BusyClient.busy = False
         assert _agent(db).run_conversation("Retry", conversation_history=[])["completed"]
+        assert [m for m, _ in _WireClient.instances[2].requests] == ["thread/resume"]
         assert _WireClient.instances[2].requests[0][1]["threadId"] == "thread-1"
     finally:
         db.close()

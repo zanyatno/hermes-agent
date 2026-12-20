@@ -262,6 +262,23 @@ class TestLifecycle:
         assert s.ensure_started() == "fresh-2"
         assert [m for m, _ in client.requests] == ["thread/resume", "thread/start"]
 
+    def test_resume_retries_same_id_after_overload(self):
+        from agent.transports.codex_app_server import CodexAppServerError
+
+        client = FakeClient()
+        session = make_session(client, resume_thread_id="stored-1")
+
+        def resume(method, params):
+            if len(client.requests) == 1:
+                raise CodexAppServerError(code=-32001, message="overloaded")
+            return {"thread": {"id": params["threadId"]}}
+
+        client._request_handler = resume
+        with pytest.raises(CodexAppServerError, match="overloaded"):
+            session.ensure_started()
+        assert session.ensure_started() == "stored-1"
+        assert [(m, p["threadId"]) for m, p in client.requests] == [("thread/resume", "stored-1")] * 2
+
     def test_close_idempotent(self):
         client = FakeClient()
         s = make_session(client)

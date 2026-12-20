@@ -199,6 +199,17 @@ class CodexThreadResumeError(CodexAppServerError):
         self.thread_id = thread_id
 
 
+def _temporary_resume_failure(exc: CodexAppServerError, wanted: str) -> bool:
+    """Codex app-server error_code.rs and tests/suite/v2/thread_resume.rs."""
+    if exc.code == -32001:  # OVERLOADED_ERROR_CODE
+        return True
+    if isinstance(exc.data, dict) and exc.data.get("reason") == "serverShuttingDown":
+        return True
+    # Codex 0.179 reports both an active writer and a missing rollout as
+    # invalid requests. Only the former should keep the binding for retry.
+    return exc.code == -32600 and exc.message == f"thread {wanted} already has an active writer"
+
+
 def _extract_thread_id(result: dict) -> Optional[str]:
     """Different codex versions serialize the id under thread.id / sessionId / threadId."""
     thread_obj = result.get("thread") or {}
@@ -315,7 +326,7 @@ class CodexAppServerSession:
             # the runtime retire this client and preserve the binding.
             raise
         except CodexAppServerError as exc:
-            if "rollout is locked" in exc.message.lower():
+            if _temporary_resume_failure(exc, wanted):
                 raise
             raise CodexThreadResumeError(wanted, exc.message) from exc
         thread_id = _extract_thread_id(result)
